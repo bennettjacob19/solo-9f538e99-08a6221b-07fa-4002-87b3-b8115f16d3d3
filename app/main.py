@@ -11,6 +11,14 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .drill import BEHAVIORS, Drill, PhoneSpec
+from .media import MediaBatch
+from .media_planner import (
+    MAX_CALLS,
+    CallInput,
+    MediaPlanInfeasible,
+    PhoneInput,
+    plan_media,
+)
 from .planner import (
     MAX_EXTENSIONS,
     MAX_SECONDS,
@@ -19,16 +27,18 @@ from .planner import (
     ScheduleInfeasible,
     make_plan,
 )
+from .sdp import MODE_MUX, MODE_SEPARATE, PORT_MODES
 
 HOST = "127.0.0.1"
 
 app = FastAPI(
     title="SIP Hunt Drill Desk",
-    version="1.0.0",
+    version="1.1.0",
     description=(
-        "值班台打一次电话，让 2～6 台本地样例分机都有机会接听。\n\n"
-        "先排程：每台分机在总时限内响足填写的秒数，同时振铃台数不超过上限。"
-        "有解时通过真实 UDP 发送 SIP 信令；无解时返回 422 且**不发出任何 SIP 包**。"
+        "值班台打一次电话，让 2～6 台本地样例分机都有机会接听；并提供媒体连通"
+        "验收：在端口限额内用真实 SIP 报文交换 SDP，协商收包地址后实发 RTP 测试"
+        "包与 RTCP 接收报告。\n\n"
+        "先排程/规划：无解或端口不够时返回 422，且**不发出任何 SIP/媒体包**。"
     ),
 )
 
@@ -166,6 +176,189 @@ class Drills:
 drills = Drills()
 
 
+# ---------------------------------------------------------------------------
+# Media acceptance batch
+# ---------------------------------------------------------------------------
+MAX_SSRC = 0xFFFFFFFF
+
+
+class MediaPhoneIn(BaseModel):
+    extension: str = Field(min_length=1, max_length=32, description="话机分机号。")
+    port_mode: str = Field(
+        default=MODE_SEPARATE,
+        description=(
+            f"{MODE_SEPARATE}（只支持 RTP/RTCP 分口）或 {MODE_MUX}"
+            "（也支持 RTP/RTCP 复用，a=rtcp-mux）。"
+        ),
+    )
+    ssrc: int = Field(
+        ge=0,
+        le=MAX_SSRC,
+        description="该话机在本批 RTP 流使用的 32 位 SSRC。",
+    )
+
+    @field_validator("port_mode")
+    @classmethod
+    def _known_mode(cls, value: str) -> str:
+        if value not in PORT_MODES:
+            raise ValueError(f"port_mode must be one of {', '.join(PORT_MODES)}")
+        return value
+
+
+class MediaCallIn(BaseModel):
+    call_id: str = Field(min_length=1, max_length=64, description="通话编号，本批唯一。")
+    caller: MediaPhoneIn = Field(description="主叫侧话机。")
+    callee: MediaPhoneIn = Field(description="被叫侧话机。")
+
+
+class MediaBatchRequest(BaseModel):
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "calls": [
+                        {
+                            "call_id": "call-1",
+                            "caller": {"extension": "A1", "port_mode": "mux",
+                                       "ssrc": 111111},
+                            "callee": {"extension": "B1", "port_mode": "mux",
+                                       "ssrc": 222222},
+                        },
+                        {
+                            "call_id": "call-2",
+                            "caller": {"extension": "A2", "port_mode": "mux",
+                                       "ssrc": 111111},
+                            "callee": {"extension": "B2", "port_mode": "mux",
+                                       "ssrc": 333333},
+                        },
+                    ],
+                    "media_port_budget": 3,
+                    "rtp_packets": 5,
+                }
+            ]
+        }
+    }
+    calls: list[MediaCallIn] = Field(
+        min_length=1,
+        max_length=MAX_CALLS,
+        description="本批 1～6 通本地话机通话。",
+    )
+    media_port_budget: int = Field(
+        ge=1,
+        le=65535,
+        description="本批允许同时绑定的 UDP 媒体端口数（不含 SIP 信令端口）。",
+    )
+    rtp_packets: int = Field(
+        default=5, ge=1, le=200,
+        description="每个话机在媒体阶段实发的 RTP 测试包数量。",
+    )
+
+    @model_validator(mode="after")
+    def _cross_checks(self) -> "MediaBatchRequest":
+        ids = [call.call_id for call in self.calls]
+        if len(ids) != len(set(ids)):
+            raise ValueError("call_id values must be unique within a batch")
+        extensions = [
+            phone.extension
+            for call in self.calls
+            for phone in (call.caller, call.callee)
+        ]
+        if len(extensions) != len(set(extensions)):
+            raise ValueError("extension numbers must be unique within a batch")
+        for call in self.calls:
+            if call.caller.ssrc == call.callee.ssrc:
+                raise ValueError(
+                    f"call {call.call_id}: caller and callee SSRC must differ"
+                )
+        return self
+
+    def to_domain(self) -> list[CallInput]:
+        return [
+            CallInput(
+                call_id=call.call_id,
+                caller=PhoneInput(
+                    extension=call.caller.extension,
+                    port_mode=call.caller.port_mode,
+                    ssrc=call.caller.ssrc,
+                ),
+                callee=PhoneInput(
+                    extension=call.callee.extension,
+                    port_mode=call.callee.port_mode,
+                    ssrc=call.callee.ssrc,
+                ),
+            )
+            for call in self.calls
+        ]
+
+
+class MediaBatches:
+    def __init__(self) -> None:
+        self._items: dict[str, MediaBatch] = {}
+        self._lock = asyncio.Lock()
+
+    async def add(self, batch: MediaBatch) -> None:
+        async with self._lock:
+            self._items[batch.batch_id] = batch
+
+    def get(self, batch_id: str) -> MediaBatch | None:
+        return self._items.get(batch_id)
+
+
+media_batches = MediaBatches()
+
+
+@app.post(
+    "/api/media/plan",
+    summary="只做端口合规规划：不绑定、不发 SIP、不发媒体",
+)
+async def plan_media_batch(request: MediaBatchRequest) -> dict:
+    try:
+        plan = plan_media(request.to_domain(), request.media_port_budget)
+    except MediaPlanInfeasible as exc:
+        return exc.as_dict()
+    return plan.as_dict()
+
+
+@app.post(
+    "/api/media/batches",
+    status_code=201,
+    summary="媒体连通验收：规划+绑定+真实 SIP/SDP+实发 RTP/RTCP",
+    response_description=(
+        "各通协商地址、双向实收 RTP/RTCP 记录与本批端口占用峰值；"
+        "规划或绑定失败时返回 422，且本批不发任何媒体包。"
+    ),
+)
+async def run_media_batch(request: MediaBatchRequest) -> dict:
+    try:
+        # Plan first so an infeasible batch never even creates sockets.
+        plan_media(request.to_domain(), request.media_port_budget)
+    except MediaPlanInfeasible as exc:
+        raise HTTPException(status_code=422, detail=exc.as_dict()) from exc
+    batch = MediaBatch(
+        batch_id=secrets.token_hex(8),
+        calls=request.to_domain(),
+        budget=request.media_port_budget,
+        host=HOST,
+        rtp_packets=request.rtp_packets,
+    )
+    await media_batches.add(batch)
+    report = await batch.run()
+    if not report["feasible"]:
+        raise HTTPException(status_code=422, detail=report["failure"])
+    return report
+
+
+@app.get(
+    "/api/media/batches/{batch_id}",
+    summary="查询媒体验收批次的协商地址、实收记录与端口峰值",
+)
+async def get_media_batch(batch_id: str) -> dict:
+    batch = media_batches.get(batch_id)
+    if batch is None:
+        raise HTTPException(status_code=404, detail="media batch not found")
+    return batch.snapshot()
+
+
 async def _start_drill(request: DrillRequest) -> Drill:
     try:
         plan = make_plan(
@@ -268,3 +461,5 @@ async def docs_hint(request: Request) -> dict:
 async def _shutdown() -> None:  # pragma: no cover - lifecycle hook
     for drill in drills.all():
         await drill.stop()
+    for batch in media_batches._items.values():
+        await batch.stop()
